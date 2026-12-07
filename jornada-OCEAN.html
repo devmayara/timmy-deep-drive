@@ -21,9 +21,10 @@ body{padding:env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-i
 button{border:1px solid #c0a9e8;background:#34224e;color:white;padding:8px 14px;border-radius:10px;font:inherit;cursor:pointer;min-height:42px}
 button:focus-visible{outline:3px solid #ffd88e;outline-offset:3px}
 #pause{pointer-events:auto}
-#touch{position:absolute;bottom:8px;left:12px;right:12px;display:flex;justify-content:space-between;pointer-events:none}
+#touch{position:absolute;bottom:calc(var(--canvas-bottom,0px) + 8px);left:calc(var(--canvas-left,0px) + 12px);right:calc(var(--canvas-right,0px) + 12px);display:flex;justify-content:space-between;pointer-events:none}
 #touch div{display:flex;gap:8px}
 #touch button{pointer-events:auto;touch-action:none;user-select:none;-webkit-user-select:none;width:clamp(48px,8vw,76px);height:clamp(48px,8vw,76px);background:#352452e6;font-size:24px;padding:0}
+#touch button[data-action="attack"],#touch button[data-action="jump"]{border-radius:50%}
 #touch button.active{background:#6e4e96}
 .overlay{position:absolute;inset:0;display:grid;place-items:center;background:#181226a8;padding:9px}
 .panel{background:#241737;border:1px solid #9e82c6;border-radius:18px;padding:clamp(14px,4vh,34px);width:min(100%,550px);max-height:100%;overflow:auto;box-shadow:0 12px 35px #110d1c80}
@@ -184,9 +185,8 @@ p{line-height:1.45;margin:10px 0 14px}
 .chapter-intro[data-chapter="4"]{--phase-art:var(--art-metropole)}
 .chapter-intro[data-chapter="5"]{--phase-art:var(--art-capital)}
 @media (min-width: 600px) {
-  #modal.chapter-intro{justify-items:end;padding-inline:clamp(14px,5vw,80px)}
+  #modal.chapter-intro{justify-items:center;padding-inline:clamp(14px,5vw,80px)}
   #modal.chapter-intro .panel{width:min(68%,550px)}
-  #modal.chapter-intro[data-chapter="5"]{justify-items:start}
 }
 
 #boss-hud{position:absolute;bottom:12px;left:50%;transform:translateX(-50%);width:min(39vw,370px);
@@ -422,16 +422,17 @@ class Controls {
       const button = event.target.closest('[data-action]');
       if (!button || !active()) return;
       event.preventDefault();
-      button.setPointerCapture(event.pointerId);
       onMode(true);
       select(event.pointerId, button.dataset.action);
+      try { button.setPointerCapture(event.pointerId); }
+      catch { /* Global release listeners still clear this pointer. */ }
     });
-    for (const type of ['pointerup','pointercancel','lostpointercapture']) {
-      touch.addEventListener(type, event => {
-        this.sources.delete(event.pointerId);
-        this.paint();
-      });
-    }
+    const releasePointer = event => {
+      if (this.sources.delete(event.pointerId)) this.paint();
+    };
+    addEventListener('pointerup', releasePointer);
+    addEventListener('pointercancel', releasePointer);
+    touch.addEventListener('lostpointercapture', releasePointer);
   }
   held(action) { return Array.from(this.sources.values()).includes(action); }
   press(action) { return this.edges.delete(action); }
@@ -892,6 +893,7 @@ return {textureNavigators, navigatorPose};
 const {Play} = (()=>{
 
 const RUN = 285, JUMP = 535, GRACE = 105, BUFFER = 115;
+const TOUCH_BUFFER=155, TOUCH_MIN_JUMP=105;
 const ARTIFACT_ICONS=['Compass','Customer','Blueprint'];
 
 class Play extends Phaser.Scene {
@@ -943,7 +945,7 @@ class Play extends Phaser.Scene {
     this.updatePlaza=null;
     this.delivered=new Set();
     Object.assign(this,{health:3, collected:new Set(), coins:0, falls:0, bossDown:false,
-      at:START, invincible:0, nextShot:0, jumpUntil:-1, groundUntil:-1,
+      at:START, invincible:0, nextShot:0, jumpUntil:-1, groundUntil:-1, jumpAssistUntil:-1, queuedTouchJump:false,
       elapsed:0, facing:1, statusUntil:0, finished:false, gait:0, landing:0, wasFalling:false});
     if(chapter!==1) drawCity(this,map);
     else this.restoration=drawVillage(this);
@@ -960,7 +962,7 @@ class Play extends Phaser.Scene {
     this.physics.world.setBounds(0,0,map.width,HEIGHT+180,true,true,false,false);
     this.player.setCollideWorldBounds(true);
     this.physics.add.collider(this.player,floor);
-    this.cameras.main.setBounds(0,0,map.width,HEIGHT).startFollow(this.player,true,.10,1).setFollowOffset(-110,0);
+    this.cameras.main.setBounds(0,0,map.width,HEIGHT).setZoom(this.ui.cameraZoom()).startFollow(this.player,true,.10,1).setFollowOffset(-110,0);
 
     this.banner=this.add.text(480,78,'',{font:'bold 19px system-ui',color:'#fff4e7',
       backgroundColor:'#2b1b41',padding:{x:12,y:8}}).setOrigin(.5).setScrollFactor(0).setDepth(15);
@@ -1283,7 +1285,7 @@ class Play extends Phaser.Scene {
         distance=gap;
       }
     }
-    this.ui.totem(nearby,this.cameras.main.scrollX);
+    this.ui.totem(nearby,this.cameras.main);
   }
 
   guide(message) {
@@ -1427,7 +1429,8 @@ class Play extends Phaser.Scene {
     this.cameras.main.centerOn(this.at[0]+110,this.at[1]);
     this.health=3;
     this.invincible=this.elapsed+650;
-    this.jumpUntil=this.groundUntil=-1;
+    this.jumpUntil=this.groundUntil=this.jumpAssistUntil=-1;
+    this.queuedTouchJump=false;
     for(const pool of [this.good,this.bad]) for(const o of pool.getChildren()) this.disable(o);
     this.resetEnemies();
     this.tell('Tente de novo · '+(this.at===START?'início da fase':'último checkpoint'));
@@ -1525,6 +1528,23 @@ class Play extends Phaser.Scene {
     o.label.setPosition(o.x,o.y-o.height/2-15);
   }
 
+  updateJump(body,controls) {
+    if(body.blocked.down) this.groundUntil=this.elapsed+GRACE;
+    if(controls.press('jump')) {
+      this.queuedTouchJump=this.ui.touchJump();
+      this.jumpUntil=this.elapsed+(this.queuedTouchJump?TOUCH_BUFFER:BUFFER);
+    }
+    if(this.elapsed<=this.jumpUntil && this.elapsed<=this.groundUntil) {
+      body.setVelocityY(-JUMP);
+      this.ui.sound('jump');
+      this.jumpAssistUntil=this.queuedTouchJump?this.elapsed+TOUCH_MIN_JUMP:-1;
+      this.groundUntil=this.jumpUntil=-1;
+      this.queuedTouchJump=false;
+    }
+    if(this.elapsed>=this.jumpAssistUntil && !controls.held('jump') && body.velocity.y<-290)
+      body.setVelocityY(-290);
+  }
+
   update(_time,delta) {
     if(this.finished || this.ui.blocked()) return;
     this.elapsed+=Math.min(delta,50);
@@ -1537,14 +1557,7 @@ class Play extends Phaser.Scene {
       p.setFlipX(direction<0);
     }
     body.setAccelerationX(direction*2100).setDragX(direction?0:2400);
-    if(body.blocked.down) this.groundUntil=this.elapsed+GRACE;
-    if(c.press('jump')) this.jumpUntil=this.elapsed+BUFFER;
-    if(this.elapsed<=this.jumpUntil && this.elapsed<=this.groundUntil) {
-      body.setVelocityY(-JUMP);
-      this.ui.sound('jump');
-      this.groundUntil=this.jumpUntil=-1;
-    }
-    if(!c.held('jump') && body.velocity.y<-290) body.setVelocityY(-290);
+    this.updateJump(body,c);
     if((c.press('attack') || c.held('attack')) && this.elapsed>=this.nextShot) {
       this.nextShot=this.elapsed+320;
       this.ui.sound('shot');
@@ -1829,6 +1842,14 @@ const input=new Controls(touch,{active:()=>!blocked(),onMode:value=>{
   else if(screen==='paused' && !portrait()) resume();
 }});
 
+function positionTouchControls() {
+  const canvas=game?.canvas;
+  if(!canvas || !canvas.clientWidth) return;
+  touch.style.setProperty('--canvas-left',canvas.offsetLeft+'px');
+  touch.style.setProperty('--canvas-right',Math.max(0,stage.clientWidth-canvas.offsetLeft-canvas.clientWidth)+'px');
+  touch.style.setProperty('--canvas-bottom',Math.max(0,stage.clientHeight-canvas.offsetTop-canvas.clientHeight)+'px');
+}
+
 function syncVisibility() {
   rotate.hidden=!portrait();
   modal.hidden=screen==='playing';
@@ -1901,7 +1922,7 @@ function panel(state,title,description,buttons) {
 
 function splash() {
   panel('splash','TimmY — A Jornada OCEAN','',
-    ready?[['Começar',menu]]:[]);
+    ready?[['Começar',enterGame]]:[]);
   if(ready) return;
   const loading=document.createElement('div');
   loading.className='splash-loading';
@@ -1914,6 +1935,16 @@ function splash() {
   progress.setAttribute('aria-label','Carregamento do jogo');
   loading.append(message,progress);
   actions.append(loading);
+}
+
+function enterGame() {
+  audio.unlock();
+  audio.setPlaying(true);
+  const shell=byId('shell');
+  if(!document.fullscreenElement && shell.requestFullscreen) {
+    shell.requestFullscreen().catch(()=>{});
+  }
+  menu();
 }
 
 function menu() {
@@ -2099,8 +2130,11 @@ const ui={
     portalAction=action;
     syncVisibility();
   },
+  touchJump:()=>touchMode,
+  cameraZoom:()=>touchCapable && stage.clientHeight<=600 ? 1.10 : 1,
   ready(current) {
     scene=current;
+    positionTouchControls();
     this.boss(null);
     this.totem(null);
     coachMessage.textContent='';
@@ -2110,7 +2144,7 @@ const ui={
     if(portrait() || document.hidden) pause();
     else stage.focus({preventScroll:true});
   },
-  totem(totem,scrollX=0) {
+  totem(totem,camera) {
     if(nearbyTotem!==totem) {
       nearbyTotem=totem;
       totemButton.hidden=blocked() || !totem;
@@ -2122,8 +2156,8 @@ const ui={
     if(!totem) return;
     totemButton.classList.toggle('tool-needed',totem.highlighted);
     const canvas=game.canvas;
-    const x=canvas.offsetLeft+(totem.x-scrollX)*canvas.clientWidth/game.scale.gameSize.width;
-    const y=canvas.offsetTop+275*canvas.clientHeight/game.scale.gameSize.height;
+    const x=canvas.offsetLeft+(totem.x-camera.worldView.x)*camera.zoom*canvas.clientWidth/game.scale.gameSize.width;
+    const y=canvas.offsetTop+(275-camera.worldView.y)*camera.zoom*canvas.clientHeight/game.scale.gameSize.height;
     const inset=totemButton.offsetWidth/2+5;
     totemButton.style.left=Math.min(stage.clientWidth-inset,Math.max(inset,x))+'px';
     totemButton.style.top=y+'px';
@@ -2617,6 +2651,7 @@ game=new Phaser.Game({
     this.scene.stop();
   }},new Play(ui,input)],
 });
+game.scale.on('resize',positionTouchControls);
 if(query.has('qa')) window.qa={game,input,audio,play:()=>scene,screen:()=>screen};
 
 })();
